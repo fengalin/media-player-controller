@@ -302,7 +302,7 @@ impl PlayerPanel {
                 if self.texture.as_ref().is_none_or(|(cur, _)| cur != url) {
                     let path = url.trim_start_matches("file://");
                     let decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
-                    log::debug!("Cover art URL: {url:?} -> path: {decoded:?}");
+                    log::info!("Cover art URL: {url:?} -> path: {decoded:?}");
                     let res = image::ImageReader::open(decoded.as_ref())
                         .map_err(|err| {
                             log::warn!("Failed to read image: {err}");
