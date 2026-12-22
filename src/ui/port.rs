@@ -1,10 +1,9 @@
 use eframe::egui;
-use once_cell::sync::Lazy;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use crate::midi::{self, port::Direction};
 
-static DISCONNECTED: Lazy<Arc<str>> = Lazy::new(|| "Disconnected".into());
+static DISCONNECTED: LazyLock<Arc<str>> = LazyLock::new(|| "Disconnected".into());
 const STORAGE_PORT_IN: &str = "port_in";
 const STORAGE_PORT_OUT: &str = "port_out";
 
