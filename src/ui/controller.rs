@@ -15,6 +15,10 @@ use crate::{
 const CTRL_SURF_CONNECTION_TIMEOUT: Duration = Duration::from_millis(250);
 const TRACK_META_RETRY_DELAY: Duration = Duration::from_millis(250);
 
+// TODO: the `timer` crate hasn't had a release since 0.2.0 (2017), though
+// the repo sees occasional maintenance. Consider replacing timer::Timer
+// with a cancel-flag approach built on crossbeam_channel.
+
 pub struct Spawner {
     pub req_rx: channel::Receiver<app::Request>,
     pub err_tx: channel::Sender<anyhow::Error>,
@@ -366,7 +370,7 @@ impl Controller {
         if self
             .ctrl_surf
             .as_ref()
-            .map_or(false, |cs| !cs.lock().unwrap().is_connected())
+            .is_some_and(|cs| !cs.lock().unwrap().is_connected())
         {
             let res = self.scan_next();
             if res.is_some() {
@@ -500,7 +504,7 @@ impl Controller {
                 let is_connected = self
                     .ctrl_surf
                     .as_ref()
-                    .map_or(false, |cs| cs.lock().unwrap().is_connected());
+                    .is_some_and(|cs| cs.lock().unwrap().is_connected());
                 if !is_connected {
                     self.players.send_all_data()?;
                 } else {

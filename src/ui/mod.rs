@@ -5,7 +5,6 @@ pub mod dispatcher;
 pub use dispatcher::Dispatcher;
 
 pub mod controller;
-pub use controller::Spawner;
 
 pub mod ctrl_surf;
 pub use ctrl_surf::ControlSurfacePanel;

@@ -72,14 +72,14 @@ impl ControlSurfacePanel {
     pub fn setup(storage: Option<&dyn eframe::Storage>) -> Option<Response> {
         use Response::*;
 
-        if let Some(storage) = storage {
-            if let Some(ctrl_surf) = storage.get_string(STORAGE_CTRL_SURF) {
-                if ctrl_surf == NO_CTRL_SURF.as_ref() {
-                    return Some(Unuse);
-                }
-
-                return Some(Use(ctrl_surf.into()));
+        if let Some(storage) = storage
+            && let Some(ctrl_surf) = storage.get_string(STORAGE_CTRL_SURF)
+        {
+            if ctrl_surf == NO_CTRL_SURF.as_ref() {
+                return Some(Unuse);
             }
+
+            return Some(Use(ctrl_surf.into()));
         }
 
         None

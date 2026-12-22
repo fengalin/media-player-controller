@@ -11,7 +11,7 @@ impl Msg {
         self.0.as_ref()
     }
 
-    pub fn display(&self) -> bytes::Displayable {
+    pub fn display(&self) -> bytes::Displayable<'_> {
         bytes::Displayable::from(self.0.as_ref())
     }
 
