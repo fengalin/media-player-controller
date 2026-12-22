@@ -14,16 +14,23 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+
+    - name: Install deps
+      run: |
+        sudo apt-get update
+        sudo apt-get install --no-install-recommends -y libasound2-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libpulse-dev
+
     - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: rustfmt, clippy
+
     - uses: Swatinem/rust-cache@v2
 
     - name: fmt
       run: cargo fmt --all -- --check
-
-    - name: Install base deps
-      run: |
-        sudo apt install --no-install-recommends -y libasound2-dev libdbus-1-dev libxcb-shape0-dev libxcb-xfixes0-dev libspeechd-dev libxkbcommon-dev
 
     - name: clippy
       run: cargo clippy --no-deps --all-targets -- -D warnings
@@ -32,6 +39,4 @@ jobs:
       run: cargo build --no-default-features
 
     - name: Build with default features
-      run: |
-        sudo apt install libpulse-dev
-        cargo build
+      run: cargo build
