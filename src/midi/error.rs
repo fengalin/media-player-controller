@@ -6,14 +6,8 @@ pub enum Error {
     #[error("MIDI initialization failed")]
     Init(#[from] midir::InitError),
 
-    #[error("Error connecting to MIDI port {}", .0)]
-    Connection(Arc<str>),
-
     #[error("MIDI port not connected")]
     NotConnected,
-
-    #[error("Midi port creation failed")]
-    PortCreation,
 
     #[error("MIDI port connection failed")]
     PortConnection,

@@ -1,13 +1,11 @@
 mod error;
 pub use error::Error;
 
-mod io;
-
 pub mod msg;
 pub use msg::Msg;
 
 pub mod port;
-pub use port::{DirectionalPorts, PortsIn, PortsOut};
+pub use port::{DirectionalPorts, InOutManager, PortsIn, PortsOut};
 
 pub mod sysex {
     use super::Tag;
