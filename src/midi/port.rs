@@ -162,20 +162,12 @@ impl PortsOut {
     }
 }
 
-enum State {
-    Static,
-    Scanning {
-        iter: Box<dyn Iterator<Item = Arc<str>>>,
-    },
-}
-
 pub struct InOutManager {
     pub ins: PortsIn,
     pub outs: PortsOut,
     midi_in: Option<midir::MidiInputConnection<channel::Sender<Msg>>>,
     midi_out: Option<midir::MidiOutputConnection>,
     msg_tx: channel::Sender<Msg>,
-    state: State,
 }
 
 impl InOutManager {
@@ -186,7 +178,6 @@ impl InOutManager {
             midi_in: None,
             midi_out: None,
             msg_tx,
-            state: State::Static,
         }
     }
 
@@ -199,10 +190,16 @@ impl InOutManager {
                         .connect(port_name, self.msg_tx.clone(), |_ts, msg, msg_tx| {
                             let _ = msg_tx.send(msg.into());
                         })?;
+                if let Some(old) = self.midi_in.take() {
+                    old.close();
+                }
                 self.midi_in = Some(conn);
             }
             Out => {
                 let conn = self.outs.connect(port_name)?;
+                if let Some(old) = self.midi_out.take() {
+                    old.close();
+                }
                 self.midi_out = Some(conn);
             }
         }
@@ -232,10 +229,6 @@ impl InOutManager {
         self.midi_in.is_some() && self.midi_out.is_some()
     }
 
-    pub fn is_scanning(&self) -> bool {
-        matches!(self.state, State::Scanning { .. })
-    }
-
     pub fn send(&mut self, msg: Msg) -> Result<(), Error> {
         match self.midi_out.as_mut() {
             Some(conn) => conn.send(&msg).map_err(|err| {
@@ -253,69 +246,10 @@ impl InOutManager {
     }
 
     pub fn refresh(&mut self) -> Result<(), Error> {
-        if self.is_scanning() {
-            return Err(Error::ScanningPorts);
-        }
-
         self.ins.refresh()?;
         self.outs.refresh()?;
 
         Ok(())
-    }
-
-    /// Returns the next port name for scanning.
-    ///
-    /// If the [`InOutManager`] is in `Static` mode, this will
-    /// attempt to connect in and out ports with the same name
-    /// and switch to scanning mode if a connection could be established.
-    ///
-    /// If the [`InOutManager`] is already in `Scanning` mode,
-    /// this will attempt to connect the next ports with the same
-    /// name.
-    ///
-    /// # Returns
-    ///
-    /// - `Some(port_name)` if in & out `port_name` ports could be connected.
-    /// - `None` if no more ports were available or could be connected.
-    pub fn scanner_next(&mut self) -> Option<Arc<str>> {
-        use State::*;
-
-        // Take ownership of the state so that we can get `iter`
-        // as mutable while using `self` as mutable too.
-        let state = std::mem::replace(&mut self.state, Static);
-        let mut iter = match state {
-            Static => Box::new(self.ins.list().collect::<Vec<Arc<str>>>().into_iter()),
-            Scanning { iter } => iter,
-        };
-
-        let mut cur = None;
-        for port_name in iter.by_ref() {
-            let could_connect_both = self.connect(Direction::In, port_name.clone()).is_ok()
-                && self.connect(Direction::Out, port_name.clone()).is_ok();
-
-            if could_connect_both {
-                cur = Some(port_name);
-                break;
-            }
-        }
-
-        if cur.is_none() {
-            log::debug!("No more ports to scan");
-            return None;
-        }
-
-        self.state = Scanning { iter };
-
-        cur
-    }
-
-    /// Aborts the `Scanner` mode.
-    ///
-    /// This allows switching back to `Static` mode,
-    /// e.g. when a device could be found on currently
-    /// connected ports.
-    pub fn abort_scanner(&mut self) {
-        self.state = State::Static;
     }
 }
 

@@ -7,6 +7,9 @@ pub use msg::Msg;
 pub mod port;
 pub use port::{DirectionalPorts, InOutManager, PortsIn, PortsOut};
 
+pub mod scanner;
+pub use scanner::Scanner;
+
 pub mod sysex {
     use super::Tag;
     pub const TAG: Tag = Tag::from(0xf0);
