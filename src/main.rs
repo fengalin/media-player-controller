@@ -10,9 +10,7 @@ mod ui;
 const APP_NAME: &str = "Media Player Controller";
 
 fn main() -> eframe::Result<()> {
-    env_logger::Builder::new()
-        .filter_level(log::LevelFilter::Debug)
-        .init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let options = eframe::NativeOptions::default();
     eframe::run_native(

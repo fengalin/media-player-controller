@@ -721,7 +721,7 @@ impl From<Metadata> for ctrl_surf::Track {
             .and_then(|artists| artists.first().map(|artist| Arc::from(artist.as_str())));
 
         let image_url = meta.art_url().map(Arc::from);
-        log::debug!("Metadata art_url: {image_url:?}");
+        log::info!("Metadata art_url: {image_url:?}");
 
         let duration = meta.length().map(|d| {
             let micros = d.as_micros();
