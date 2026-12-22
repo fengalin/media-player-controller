@@ -2,7 +2,7 @@ use crossbeam_channel as channel;
 use eframe::egui;
 use std::sync::{Arc, Mutex};
 
-use super::{controller, Dispatcher};
+use super::{Dispatcher, controller};
 use crate::{ctrl_surf, midi};
 
 pub enum Request {
@@ -92,8 +92,8 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::TopBottomPanel::top("top-area").show(ctx, |ui| {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::top("top-area").show(ui, |ui| {
             ui.add_space(10f32);
             ui.heading("Media Player Controller");
             ui.add_space(10f32);
@@ -116,7 +116,7 @@ impl eframe::App for App {
             ui.add_space(2f32);
         });
 
-        egui::TopBottomPanel::bottom("status-area").show(ctx, |ui| {
+        egui::Panel::bottom("status-area").show(ui, |ui| {
             self.pop_err();
             if let Some(ref err) = self.last_err {
                 ui.add_space(5f32);
@@ -133,7 +133,7 @@ impl eframe::App for App {
             }
         });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             let resp = self.player_panel.lock().unwrap().show(ui);
             Dispatcher::<super::PlayerPanel>::handle(self, resp);
         });
@@ -147,7 +147,7 @@ impl eframe::App for App {
         self.clear_last_err();
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         log::info!("Exiting...");
         self.send_req(Request::ResetControlSurface);
     }

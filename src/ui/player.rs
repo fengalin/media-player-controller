@@ -1,13 +1,15 @@
 use eframe::egui;
-use once_cell::sync::Lazy;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use crate::{
     ctrl_surf::{self, Timecode},
     mpris,
 };
 
-static NO_PLAYER: Lazy<Arc<str>> = Lazy::new(|| "No Player".into());
+static NO_PLAYER: LazyLock<Arc<str>> = LazyLock::new(|| "No Player".into());
 const STORAGE_PLAYER: &str = "player";
 
 pub enum Response {
@@ -65,12 +67,12 @@ impl PlayerPanel {
 
         let mut resp = None;
 
-        let mut margin = ui.spacing().window_margin;
+        let mut margin = egui::epaint::MarginF32::from(ui.spacing().window_margin);
         margin.left = 0.0;
-        egui::TopBottomPanel::top("player-selection")
+        egui::Panel::top("player-selection")
             .frame(egui::Frame::default().inner_margin(margin))
             .show_separator_line(false)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 let player_resp = egui::ComboBox::from_label("Player")
                     .selected_text(self.cur.as_ref())
                     .show_ui(ui, |ui| {
@@ -96,121 +98,119 @@ impl PlayerPanel {
             });
 
         margin.bottom = 0.0;
-        egui::TopBottomPanel::bottom("player-progress-and-controls")
+        egui::Panel::bottom("player-progress-and-controls")
             .frame(egui::Frame::default().inner_margin(margin))
             .show_separator_line(false)
-            .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    use crate::mpris::Caps;
+            .show(ui, |ui| {
+                use crate::mpris::Caps;
 
-                    let mut margin = ui.spacing().window_margin;
-                    margin.right = 0.0;
-                    margin.top /= 2.0;
-                    margin.bottom /= 2.0;
+                let mut margin = egui::epaint::MarginF32::from(ui.spacing().window_margin);
+                margin.right = 0.0;
+                margin.top /= 2.0;
+                margin.bottom /= 2.0;
 
-                    egui::SidePanel::right("player-position-controls")
-                        .frame(egui::Frame::default().inner_margin(margin))
-                        .show_separator_line(false)
-                        .show_inside(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.monospace(format!(
-                                    "{} / {}",
-                                    self.position_str.as_ref().map_or("--:--", String::as_str),
-                                    self.duration_str.as_ref().map_or("--:--", String::as_str),
-                                ));
+                egui::Panel::right("player-position-controls")
+                    .frame(egui::Frame::default().inner_margin(margin))
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.monospace(format!(
+                                "{} / {}",
+                                self.position_str.as_ref().map_or("--:--", String::as_str),
+                                self.duration_str.as_ref().map_or("--:--", String::as_str),
+                            ));
 
-                                #[cfg(feature = "pulsectl")]
-                                let can_mute = true;
-                                #[cfg(not(feature = "pulsectl"))]
-                                let can_mute = self.caps.contains(Caps::VOLUME);
+                            #[cfg(feature = "pulsectl")]
+                            let can_mute = true;
+                            #[cfg(not(feature = "pulsectl"))]
+                            let can_mute = self.caps.contains(Caps::VOLUME);
 
-                                ui.add_enabled_ui(can_mute, |ui| {
-                                    let mute_btn = if self.is_muted {
-                                        ui.button("🔇")
+                            ui.add_enabled_ui(can_mute, |ui| {
+                                let mute_btn = if self.is_muted {
+                                    ui.button("🔇")
+                                } else {
+                                    ui.button("🔉")
+                                };
+                                if mute_btn.clicked() {
+                                    resp = if !self.is_muted {
+                                        Some(Mute)
                                     } else {
-                                        ui.button("🔉")
+                                        Some(UnMute)
                                     };
-                                    if mute_btn.clicked() {
-                                        resp = if !self.is_muted {
-                                            Some(Mute)
-                                        } else {
-                                            Some(UnMute)
-                                        };
-                                    }
-                                });
-
-                                ui.add_enabled_ui(self.caps.contains(Caps::PREVIOUS), |ui| {
-                                    if ui.button("⏮").clicked() {
-                                        resp = Some(Previous);
-                                    }
-                                });
-
-                                ui.add_enabled_ui(self.cur != *NO_PLAYER, |ui| {
-                                    let play_pause_btn = if self.is_playing {
-                                        ui.button("⏸")
-                                    } else {
-                                        ui.button("▶")
-                                    };
-                                    if play_pause_btn.clicked() {
-                                        resp = Some(PlayPause);
-                                    }
-                                });
-
-                                ui.add_enabled_ui(self.caps.contains(Caps::NEXT), |ui| {
-                                    if ui.button("⏭").clicked() {
-                                        resp = Some(Next);
-                                    }
-                                });
+                                }
                             });
-                        });
 
-                    let mut margin = ui.spacing().window_margin;
-                    margin.left = 0.0;
-                    margin.top /= 2.0;
-                    margin.bottom /= 2.0;
+                            ui.add_enabled_ui(self.caps.contains(Caps::PREVIOUS), |ui| {
+                                if ui.button("⏮").clicked() {
+                                    resp = Some(Previous);
+                                }
+                            });
 
-                    let mut pos = self.position.as_secs();
-                    egui::CentralPanel::default()
-                        .frame(egui::Frame::default().inner_margin(margin))
-                        .show_inside(ui, |ui| {
-                            ui.spacing_mut().slider_width = ui.available_size().x;
-                            let mut dur = self.duration.as_secs();
-                            if dur == 0 {
-                                // Force to one otherwise the slider is centered.
-                                dur = 1;
-                            }
+                            ui.add_enabled_ui(self.cur != *NO_PLAYER, |ui| {
+                                let play_pause_btn = if self.is_playing {
+                                    ui.button("⏸")
+                                } else {
+                                    ui.button("▶")
+                                };
+                                if play_pause_btn.clicked() {
+                                    resp = Some(PlayPause);
+                                }
+                            });
 
-                            ui.add_enabled_ui(self.caps.contains(Caps::SEEK), |ui| {
-                                if ui
-                                    .add(egui::Slider::new(&mut pos, 0..=dur).show_value(false))
-                                    .changed()
-                                    && !self.is_pending_seek
-                                {
-                                    self.position = Duration::from_secs(pos);
-                                    self.is_pending_seek = true;
-                                    resp = Some(Position(self.position));
+                            ui.add_enabled_ui(self.caps.contains(Caps::NEXT), |ui| {
+                                if ui.button("⏭").clicked() {
+                                    resp = Some(Next);
                                 }
                             });
                         });
-                });
+                    });
+
+                let mut margin = egui::epaint::MarginF32::from(ui.spacing().window_margin);
+                margin.left = 0.0;
+                margin.top /= 2.0;
+                margin.bottom /= 2.0;
+
+                let mut pos = self.position.as_secs();
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::default().inner_margin(margin))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().slider_width = ui.available_size().x;
+                        let mut dur = self.duration.as_secs();
+                        if dur == 0 {
+                            // Force to one otherwise the slider is centered.
+                            dur = 1;
+                        }
+
+                        ui.add_enabled_ui(self.caps.contains(Caps::SEEK), |ui| {
+                            if ui
+                                .add(egui::Slider::new(&mut pos, 0..=dur).show_value(false))
+                                .changed()
+                                && !self.is_pending_seek
+                            {
+                                self.position = Duration::from_secs(pos);
+                                self.is_pending_seek = true;
+                                resp = Some(Position(self.position));
+                            }
+                        });
+                    });
             });
 
-        let mut margin = ui.spacing().window_margin;
+        let mut margin = egui::epaint::MarginF32::from(ui.spacing().window_margin);
         margin.left = 0.0;
         margin.right = 0.0;
         margin.top *= 1.5;
         margin.bottom = 0.0;
         egui::CentralPanel::default()
             .frame(egui::Frame::default().inner_margin(margin))
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 let av_size = ui.available_size();
 
                 if let Some((_, ref texture)) = self.texture {
-                    egui::SidePanel::left("player-track-image")
+                    egui::Panel::left("player-track-image")
                         .frame(egui::Frame::default())
                         .show_separator_line(false)
-                        .show_inside(ui, |ui| {
-                            let img_size = texture.size_vec2();
+                        .show(ui, |ui| {
+                            let img_size = texture.resolution_vec2();
 
                             let mut width = (0.667 * av_size.x).min(img_size.x);
                             let mut height = img_size.y * width / img_size.x;
@@ -219,19 +219,19 @@ impl PlayerPanel {
                                 width = img_size.x * height / img_size.y;
                             }
 
-                            ui.image(
-                                texture,
-                                egui::Vec2::new(width.min(img_size.x), height.min(img_size.y)),
-                            );
+                            ui.add(egui::Image::new(texture).fit_to_exact_size(egui::Vec2::new(
+                                width.min(img_size.x),
+                                height.min(img_size.y),
+                            )));
                         });
                 }
 
-                let mut margin = ui.spacing().window_margin;
+                let mut margin = egui::epaint::MarginF32::from(ui.spacing().window_margin);
                 margin.left *= 3.0;
                 margin.top = 0.0;
                 egui::CentralPanel::default()
                     .frame(egui::Frame::default().inner_margin(margin))
-                    .show_inside(ui, |ui| {
+                    .show(ui, |ui| {
                         ui.vertical(|ui| {
                             if let Some(artist) = self.artist.as_ref() {
                                 ui.heading(artist.as_ref());
@@ -254,10 +254,10 @@ impl PlayerPanel {
     pub fn setup(storage: Option<&dyn eframe::Storage>) -> Option<Response> {
         use Response::*;
 
-        if let Some(storage) = storage {
-            if let Some(player) = storage.get_string(STORAGE_PLAYER) {
-                return Some(Use(player.into()));
-            }
+        if let Some(storage) = storage
+            && let Some(player) = storage.get_string(STORAGE_PLAYER)
+        {
+            return Some(Use(player.into()));
         }
 
         None
@@ -299,11 +299,11 @@ impl PlayerPanel {
 
         match track.image_url {
             Some(ref url) => {
-                if self.texture.as_ref().map_or(true, |(cur, _)| cur != url) {
+                if self.texture.as_ref().is_none_or(|(cur, _)| cur != url) {
                     let path = url.trim_start_matches("file://");
                     let decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
                     log::debug!("Cover art URL: {url:?} -> path: {decoded:?}");
-                    let res = image::io::Reader::open(decoded.as_ref())
+                    let res = image::ImageReader::open(decoded.as_ref())
                         .map_err(|err| {
                             log::warn!("Failed to read image: {err}");
                         })

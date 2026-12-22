@@ -9,7 +9,7 @@ mod ui;
 
 const APP_NAME: &str = "Media Player Controller";
 
-fn main() {
+fn main() -> eframe::Result<()> {
     env_logger::Builder::new()
         .filter_level(log::LevelFilter::Debug)
         .init();
@@ -18,6 +18,6 @@ fn main() {
     eframe::run_native(
         "media-player-controller",
         options,
-        Box::new(|cc| Box::new(ui::App::new(APP_NAME, cc))),
-    );
+        Box::new(|cc| Ok(Box::new(ui::App::new(APP_NAME, cc)))),
+    )
 }
