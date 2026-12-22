@@ -101,12 +101,7 @@ impl Controller {
         let (delayed_evt_tx, delayed_evt_rx) = channel::unbounded();
 
         let (midi_tx, midi_rx) = channel::unbounded();
-        let midi_ports = midi::port::InOutManager::try_new(client_name, midi_tx)
-            .context("Failed to create MIDI ports manager")
-            .map_err(|err| {
-                log::error!("{err}");
-                let _ = err_tx.send(err);
-            })?;
+        let midi_ports = midi::port::InOutManager::new(client_name, midi_tx);
 
         let (players, evt_rx) = mpris::Players::try_new()
             .context("Failed to create MPRIS players manager")
@@ -170,7 +165,7 @@ impl Controller {
             }
             DisconnectPort(direction) => {
                 self.send_to_ctrl_surf(ctrl_surf::event::Transport::Stop);
-                self.midi_ports.disconnect(direction)?;
+                self.midi_ports.disconnect(direction);
                 self.refresh_ports()?;
             }
             RefreshPorts => self.refresh_ports()?,
@@ -389,8 +384,8 @@ impl Controller {
                 Some(port_name)
             }
             None => {
-                let _ = self.midi_ports.disconnect(midi::port::Direction::In);
-                let _ = self.midi_ports.disconnect(midi::port::Direction::Out);
+                self.midi_ports.disconnect(midi::port::Direction::In);
+                self.midi_ports.disconnect(midi::port::Direction::Out);
                 self.ports_panel.lock().unwrap().update(&self.midi_ports);
                 self.must_repaint = true;
 

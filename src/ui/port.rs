@@ -14,10 +14,7 @@ pub struct DirectionalPorts {
 }
 
 impl DirectionalPorts {
-    fn update_from<IO: midir::MidiIO, Conn, D>(
-        &mut self,
-        ports: &midi::DirectionalPorts<IO, Conn, D>,
-    ) {
+    fn update_from<IO: midir::MidiIO>(&mut self, ports: &midi::DirectionalPorts<IO>) {
         self.list.clear();
         self.list.extend(ports.list());
 

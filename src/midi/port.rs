@@ -1,10 +1,10 @@
 use crossbeam_channel as channel;
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
-use super::{Error, Msg, io};
+use super::{Error, Msg};
 
-pub type PortsIn<D> = DirectionalPorts<midir::MidiInput, midir::MidiInputConnection<D>, D>;
-pub type PortsOut = DirectionalPorts<midir::MidiOutput, midir::MidiOutputConnection, ()>;
+pub type PortsIn = DirectionalPorts<midir::MidiInput>;
+pub type PortsOut = DirectionalPorts<midir::MidiOutput>;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Direction {
@@ -34,14 +34,13 @@ impl Direction {
     }
 }
 
-pub struct DirectionalPorts<IO: midir::MidiIO, Conn, D> {
+pub struct DirectionalPorts<IO: midir::MidiIO> {
     map: BTreeMap<Arc<str>, IO::Port>,
     cur: Option<Arc<str>>,
-    midi_conn: io::DirectionalConnection<IO, Conn, D>,
     client_name: Arc<str>,
 }
 
-impl<IO: midir::MidiIO, Conn, D> DirectionalPorts<IO, Conn, D> {
+impl<IO: midir::MidiIO> DirectionalPorts<IO> {
     pub fn list(&self) -> impl Iterator<Item = Arc<str>> + '_ {
         self.map.keys().cloned()
     }
@@ -50,8 +49,10 @@ impl<IO: midir::MidiIO, Conn, D> DirectionalPorts<IO, Conn, D> {
         self.cur.as_ref().cloned()
     }
 
-    pub fn is_connected(&self) -> bool {
-        self.midi_conn.is_connected()
+    pub fn disconnect(&mut self) {
+        if let Some(cur) = self.cur.take() {
+            log::debug!("Disconnected from {}", cur);
+        }
     }
 
     fn refresh_from(&mut self, conn: IO) -> Result<(), Error> {
@@ -75,26 +76,31 @@ impl<IO: midir::MidiIO, Conn, D> DirectionalPorts<IO, Conn, D> {
     }
 }
 
-impl<D: Send + Clone> PortsIn<D> {
-    pub fn try_new(client_name: Arc<str>, data: D) -> Result<Self, Error> {
-        Ok(Self {
+impl PortsIn {
+    pub fn new(client_name: Arc<str>) -> Self {
+        Self {
             map: BTreeMap::new(),
             cur: None,
-            midi_conn: io::MidiIn::<D>::try_new(&client_name, data)?,
             client_name,
-        })
+        }
     }
 
     pub fn refresh(&mut self) -> Result<(), Error> {
-        let temp_conn = midir::MidiInput::new(&format!("{} referesh In ports", self.client_name,))?;
+        let temp_conn = midir::MidiInput::new(&format!("{} referesh In ports", self.client_name))?;
 
         self.refresh_from(temp_conn)?;
 
         Ok(())
     }
 
-    pub fn connect<C>(&mut self, port_name: Arc<str>, callback: C) -> Result<(), Error>
+    pub fn connect<D, C>(
+        &mut self,
+        port_name: Arc<str>,
+        data: D,
+        callback: C,
+    ) -> Result<midir::MidiInputConnection<D>, Error>
     where
+        D: Send,
         C: FnMut(u64, &[u8], &mut D) + Send + 'static,
     {
         let port = self
@@ -103,8 +109,8 @@ impl<D: Send + Clone> PortsIn<D> {
             .ok_or_else(|| Error::PortNotFound(port_name.clone()))?
             .clone();
 
-        self.midi_conn
-            .connect(port_name.clone(), &port, &self.client_name, callback)
+        let midi_conn = midir::MidiInput::new(&self.client_name)?
+            .connect(&port, &port_name, callback, data)
             .map_err(|_| {
                 self.cur = None;
                 Error::PortConnection
@@ -113,26 +119,17 @@ impl<D: Send + Clone> PortsIn<D> {
         log::info!("Connected for Input to {}", port_name);
         self.cur = Some(port_name);
 
-        Ok(())
-    }
-
-    pub fn disconnect(&mut self) {
-        self.midi_conn.disconnect();
-
-        if let Some(cur) = self.cur.take() {
-            log::debug!("Disconnected Input from {}", cur);
-        }
+        Ok(midi_conn)
     }
 }
 
 impl PortsOut {
-    pub fn try_new(client_name: Arc<str>) -> Result<Self, Error> {
-        Ok(Self {
+    pub fn new(client_name: Arc<str>) -> Self {
+        Self {
             map: BTreeMap::new(),
             cur: None,
-            midi_conn: io::MidiOut::try_new(&client_name)?,
             client_name,
-        })
+        }
     }
 
     pub fn refresh(&mut self) -> Result<(), Error> {
@@ -144,15 +141,15 @@ impl PortsOut {
         Ok(())
     }
 
-    pub fn connect(&mut self, port_name: Arc<str>) -> Result<(), Error> {
+    pub fn connect(&mut self, port_name: Arc<str>) -> Result<midir::MidiOutputConnection, Error> {
         let port = self
             .map
             .get(&port_name)
             .ok_or_else(|| Error::PortNotFound(port_name.clone()))?
             .clone();
 
-        self.midi_conn
-            .connect(port_name.clone(), &port, &self.client_name)
+        let midi_conn = midir::MidiOutput::new(&self.client_name)?
+            .connect(&port, &port_name)
             .map_err(|_| {
                 self.cur = None;
                 Error::PortConnection
@@ -161,19 +158,7 @@ impl PortsOut {
         log::info!("Connected for Output to {}", port_name);
         self.cur = Some(port_name);
 
-        Ok(())
-    }
-
-    pub fn send(&mut self, msg: Msg) -> Result<(), Error> {
-        self.midi_conn.send(&msg)
-    }
-
-    pub fn disconnect(&mut self) {
-        self.midi_conn.disconnect();
-
-        if let Some(cur) = self.cur.take() {
-            log::debug!("Disconnected Output from {}", cur);
-        }
+        Ok(midi_conn)
     }
 }
 
@@ -184,58 +169,67 @@ enum State {
     },
 }
 
-#[derive(Debug)]
-pub enum ScannerStatus {
-    Connected,
-    Completed,
-}
-
 pub struct InOutManager {
-    pub ins: PortsIn<channel::Sender<Msg>>,
+    pub ins: PortsIn,
     pub outs: PortsOut,
+    midi_in: Option<midir::MidiInputConnection<channel::Sender<Msg>>>,
+    midi_out: Option<midir::MidiOutputConnection>,
+    msg_tx: channel::Sender<Msg>,
     state: State,
 }
 
 impl InOutManager {
-    pub fn try_new(client_name: Arc<str>, msg_tx: channel::Sender<Msg>) -> Result<Self, Error> {
-        let ins = PortsIn::try_new(client_name.clone(), msg_tx)?;
-        let outs = PortsOut::try_new(client_name)?;
-
-        Ok(Self {
-            ins,
-            outs,
+    pub fn new(client_name: Arc<str>, msg_tx: channel::Sender<Msg>) -> Self {
+        Self {
+            ins: PortsIn::new(client_name.clone()),
+            outs: PortsOut::new(client_name),
+            midi_in: None,
+            midi_out: None,
+            msg_tx,
             state: State::Static,
-        })
+        }
     }
 
     pub fn connect(&mut self, direction: Direction, port_name: Arc<str>) -> Result<(), Error> {
         use Direction::*;
         match direction {
             In => {
-                self.ins.connect(port_name, |_ts, msg, msg_tx| {
-                    let _ = msg_tx.send(msg.into());
-                })?;
+                let conn =
+                    self.ins
+                        .connect(port_name, self.msg_tx.clone(), |_ts, msg, msg_tx| {
+                            let _ = msg_tx.send(msg.into());
+                        })?;
+                self.midi_in = Some(conn);
             }
             Out => {
-                self.outs.connect(port_name)?;
+                let conn = self.outs.connect(port_name)?;
+                self.midi_out = Some(conn);
             }
         }
 
         Ok(())
     }
 
-    pub fn disconnect(&mut self, direction: Direction) -> Result<(), Error> {
+    pub fn disconnect(&mut self, direction: Direction) {
         use Direction::*;
         match direction {
-            In => self.ins.disconnect(),
-            Out => self.outs.disconnect(),
+            In => {
+                if let Some(conn) = self.midi_in.take() {
+                    conn.close();
+                }
+                self.ins.disconnect();
+            }
+            Out => {
+                if let Some(conn) = self.midi_out.take() {
+                    conn.close();
+                }
+                self.outs.disconnect();
+            }
         }
-
-        Ok(())
     }
 
     pub fn are_connected(&self) -> bool {
-        self.ins.is_connected() && self.outs.is_connected()
+        self.midi_in.is_some() && self.midi_out.is_some()
     }
 
     pub fn is_scanning(&self) -> bool {
@@ -243,7 +237,19 @@ impl InOutManager {
     }
 
     pub fn send(&mut self, msg: Msg) -> Result<(), Error> {
-        self.outs.send(msg)
+        match self.midi_out.as_mut() {
+            Some(conn) => conn.send(&msg).map_err(|err| {
+                log::error!(
+                    "Failed to send MIDI msg {}: {err}",
+                    crate::bytes::Displayable::from(msg.inner())
+                );
+                Error::Send(err)
+            }),
+            None => {
+                log::warn!("Attempt to send a msg, but MIDI Out is not connected");
+                Err(Error::NotConnected)
+            }
+        }
     }
 
     pub fn refresh(&mut self) -> Result<(), Error> {
@@ -310,5 +316,16 @@ impl InOutManager {
     /// connected ports.
     pub fn abort_scanner(&mut self) {
         self.state = State::Static;
+    }
+}
+
+impl Drop for InOutManager {
+    fn drop(&mut self) {
+        if let Some(conn) = self.midi_in.take() {
+            conn.close();
+        }
+        if let Some(conn) = self.midi_out.take() {
+            conn.close();
+        }
     }
 }
