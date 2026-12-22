@@ -301,7 +301,9 @@ impl PlayerPanel {
             Some(ref url) => {
                 if self.texture.as_ref().map_or(true, |(cur, _)| cur != url) {
                     let path = url.trim_start_matches("file://");
-                    let res = image::io::Reader::open(path)
+                    let decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
+                    log::debug!("Cover art URL: {url:?} -> path: {decoded:?}");
+                    let res = image::io::Reader::open(decoded.as_ref())
                         .map_err(|err| {
                             log::warn!("Failed to read image: {err}");
                         })
