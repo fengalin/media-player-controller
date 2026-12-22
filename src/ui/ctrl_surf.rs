@@ -1,6 +1,5 @@
 use eframe::egui;
-use once_cell::sync::Lazy;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 #[derive(Debug)]
 pub enum Response {
@@ -9,7 +8,7 @@ pub enum Response {
     Scan,
 }
 
-static NO_CTRL_SURF: Lazy<Arc<str>> = Lazy::new(|| "No Control Surface".into());
+static NO_CTRL_SURF: LazyLock<Arc<str>> = LazyLock::new(|| "No Control Surface".into());
 const STORAGE_CTRL_SURF: &str = "control_surface";
 
 pub struct ControlSurfacePanel {

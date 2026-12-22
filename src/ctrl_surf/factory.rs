@@ -1,9 +1,8 @@
-use once_cell::sync::Lazy;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
-use super::{device, ControlSurface};
+use super::{ControlSurface, device};
 
-pub static FACTORY: Lazy<Arc<Factory>> = Lazy::new(|| {
+pub static FACTORY: LazyLock<Arc<Factory>> = LazyLock::new(|| {
     Factory::default()
         .with::<device::XTouchMackie>()
         .with::<device::XTouchExtMackie>()
