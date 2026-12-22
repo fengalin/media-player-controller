@@ -2574,6 +2574,7 @@ dependencies = [
  "image",
  "log",
  "midir",
+ "percent-encoding",
  "pulsectl-rs",
  "thiserror 2.0.21",
  "timer",

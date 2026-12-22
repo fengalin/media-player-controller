@@ -409,6 +409,10 @@ impl Controller {
         use ctrl_surf::event::{AppEvent::*, Data::*, Mixer::*, Transport::*};
 
         match event {
+            Event::PlayersChanged => {
+                log::debug!("MPRIS Players: list changed");
+                self.refresh_players()?;
+            }
             Event::Transport(PlayPause) => {
                 log::info!("MPRIS Player: PlayPause");
                 self.send_to_ctrl_surf(PlayPause);

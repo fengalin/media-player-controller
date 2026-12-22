@@ -1,40 +1,42 @@
 use crossbeam_channel as channel;
+use doobs_mpris::types::{Metadata, MprisDuration, PlaybackStatus};
+use doobs_mpris::{Enumerator, MediaPlayer, Player};
 
 #[cfg(feature = "pulsectl")]
 use pulsectl::controllers::{DeviceControl, SinkController};
 
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc,
+    atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
 
 use crate::ctrl_surf::{self, CtrlSurfEvent};
 
-const PROGRESS_INTERVAL_MS: u32 = 250;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 const LOW_VOLUME: f64 = 0.1f64;
+const MPRIS_PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
+const MPRIS_OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("DBus error")]
-    Dbus(#[from] mpris::DBusError),
+    Dbus(#[from] zbus::Error),
 
-    #[error("MPRIS event error")]
-    Event(#[from] mpris::EventError),
+    #[error("DBus method error")]
+    Method(#[from] zbus::fdo::Error),
+
+    #[error("MPRIS error")]
+    Mpris(#[from] doobs_mpris::Error),
 
     #[error("MPRIS sending: {}", 0)]
     EventSend(#[from] channel::SendError<Event>),
-
-    #[error("MPRIS event recv: {}", 0)]
-    EventRecv(#[from] channel::TryRecvError),
-
-    #[error("Error finding MPRIS player: {}", .0)]
-    Finding(#[from] mpris::FindingError),
 
     #[error("No Players")]
     NoPlayers,
 
     #[error("Unknown MPRIS player {}", .0)]
-    Unknwon(Arc<str>),
+    Unknown(Arc<str>),
 
     #[cfg(feature = "pulsectl")]
     #[error("Volume controller error")]
@@ -43,6 +45,7 @@ pub enum Error {
 
 pub enum Event {
     PlayerSpawned(Arc<str>),
+    PlayersChanged,
     Caps(Caps),
     Mixer(ctrl_surf::event::Mixer),
     Data(ctrl_surf::event::Data),
@@ -73,42 +76,20 @@ impl From<ctrl_surf::event::Transport> for Event {
     }
 }
 
-impl From<mpris::Event> for Event {
-    fn from(event: mpris::Event) -> Self {
-        use ctrl_surf::{
-            event::{Data, Mixer, Transport},
-            Track,
-        };
-        use mpris::Event::*;
-
-        match event {
-            Playing => Transport::Play.into(),
-            Paused => Transport::Pause.into(),
-            Stopped | PlayerShutDown => Transport::Stop.into(),
-            VolumeChanged(value) => Mixer::Volume(value).into(),
-            TrackChanged(meta) => Data::from(Track::from(meta)).into(),
-            _ => {
-                log::warn!("Player event {:?}", event);
-                Mixer::Mute.into()
-            }
-        }
-    }
-}
-
-impl From<mpris::PlaybackStatus> for Event {
-    fn from(status: mpris::PlaybackStatus) -> Self {
+impl From<PlaybackStatus> for Event {
+    fn from(status: PlaybackStatus) -> Self {
         use ctrl_surf::event::Transport;
-        use mpris::PlaybackStatus::*;
 
         match status {
-            Playing => Transport::Play.into(),
-            Paused => Transport::Pause.into(),
-            Stopped => Transport::Stop.into(),
+            PlaybackStatus::Playing => Transport::Play.into(),
+            PlaybackStatus::Paused => Transport::Pause.into(),
+            PlaybackStatus::Stopped => Transport::Stop.into(),
         }
     }
 }
 
 bitflags::bitflags! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Caps: u16 {
         const SEEK     = 0b00000001;
         const PREVIOUS = 0b00000010;
@@ -117,10 +98,13 @@ bitflags::bitflags! {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub enum Volume {
     Unmuted,
-    Muted { prev_vol: f64 },
+    Muted {
+        prev_vol: f64,
+    },
+    #[default]
     Unknown,
 }
 
@@ -130,46 +114,36 @@ impl Volume {
     }
 }
 
-impl Default for Volume {
-    fn default() -> Self {
-        Self::Unknown
-    }
+#[derive(Debug)]
+struct PlayerEntry {
+    identity: Arc<str>,
+    bus_name: zbus::names::OwnedBusName,
 }
 
-#[derive(Debug)]
 struct CurrentPlayer {
     name: Arc<str>,
-    player: mpris::Player,
+    player: Player,
     must_stop: Arc<AtomicBool>,
     volume: Volume,
     caps: Caps,
 }
 
 pub struct Players {
-    list: Vec<Arc<str>>,
+    connection: zbus::Connection,
+    list: Vec<PlayerEntry>,
     cur: Option<CurrentPlayer>,
     evt_tx: channel::Sender<Event>,
+    watcher_stop: Arc<AtomicBool>,
     #[cfg(feature = "pulsectl")]
     volume_controller: SinkController,
     #[cfg(feature = "pulsectl")]
     device_index: u32,
 }
 
-// FIXME is this still needed now that mpris::Player no longer uses a lifetime.
-struct CurrentPlayerView<'a> {
-    player: &'a mpris::Player,
-    volume: &'a mut Volume,
-    caps: &'a mut Caps,
-
-    evt_tx: channel::Sender<Event>,
-    #[cfg(feature = "pulsectl")]
-    volume_controller: &'a mut SinkController,
-    #[cfg(feature = "pulsectl")]
-    device_index: u32,
-}
-
 impl Players {
     pub fn try_new() -> Result<(Self, channel::Receiver<Event>), Error> {
+        let connection = zbus::block_on(zbus::Connection::session())?;
+
         #[cfg(feature = "pulsectl")]
         let (volume_controller, device_index) = {
             let mut volume_controller = SinkController::create()?;
@@ -179,12 +153,17 @@ impl Players {
         };
 
         let (evt_tx, evt_rx) = channel::unbounded();
+        let watcher_stop = Arc::new(AtomicBool::new(false));
+
+        Self::spawn_player_watcher(connection.clone(), evt_tx.clone(), watcher_stop.clone());
 
         Ok((
             Self {
+                connection,
                 list: Vec::new(),
                 cur: None,
                 evt_tx,
+                watcher_stop,
                 #[cfg(feature = "pulsectl")]
                 volume_controller,
                 #[cfg(feature = "pulsectl")]
@@ -194,18 +173,68 @@ impl Players {
         ))
     }
 
+    fn spawn_player_watcher(
+        connection: zbus::Connection,
+        evt_tx: channel::Sender<Event>,
+        stopper: Arc<AtomicBool>,
+    ) {
+        std::thread::spawn(move || {
+            if let Err(err) = Self::player_watcher_loop(connection, evt_tx, stopper) {
+                log::error!("MPRIS player watcher: {err}");
+            }
+        });
+    }
+
+    fn player_watcher_loop(
+        connection: zbus::Connection,
+        evt_tx: channel::Sender<Event>,
+        stopper: Arc<AtomicBool>,
+    ) -> Result<(), Error> {
+        use futures_util::StreamExt;
+
+        let enumerator = zbus::block_on(Enumerator::new(&connection))?;
+        let mut stream = zbus::block_on(enumerator.receive_changes())?;
+
+        loop {
+            if stopper.load(Ordering::Acquire) {
+                break;
+            }
+
+            match zbus::block_on(stream.next()) {
+                Some(Ok(_event)) => {
+                    let _ = evt_tx.send(Event::PlayersChanged);
+                }
+                Some(Err(err)) => {
+                    log::error!("MPRIS player watcher error: {err}");
+                    break;
+                }
+                None => break,
+            }
+        }
+
+        Ok(())
+    }
+
     pub fn refresh(&mut self) -> Result<(), Error> {
-        let finder = mpris::PlayerFinder::new()?;
+        let enumerator = zbus::block_on(Enumerator::new(&self.connection))?;
+        let bus_names = zbus::block_on(enumerator.players())?;
+
         self.list.clear();
 
         let mut cur_found = false;
-        for player in finder.find_all()? {
-            let name: Arc<str> = player.identity().into();
+        for bus_name in bus_names {
+            let media_player =
+                zbus::block_on(MediaPlayer::new(&self.connection, bus_name.clone()))?;
+            let identity: Arc<str> = match zbus::block_on(media_player.identity()) {
+                Ok(identity) => identity.into(),
+                Err(_) => continue,
+            };
+
             if let Some(ref cur) = self.cur {
-                cur_found |= cur.name == name;
+                cur_found |= cur.name == identity;
             }
 
-            self.list.push(name);
+            self.list.push(PlayerEntry { identity, bus_name });
         }
 
         if cur_found {
@@ -222,16 +251,7 @@ impl Players {
             return Ok(());
         }
 
-        let player_name = if let Ok(player) = finder.find_active() {
-            player.identity().into()
-        } else {
-            // Couldn't find any active player, take the first in the list.
-            match self.list.get(0).cloned() {
-                Some(player_name) => player_name,
-                None => return Ok(()),
-            }
-        };
-
+        let player_name = self.list[0].identity.clone();
         self.set_cur(player_name)
     }
 
@@ -243,28 +263,16 @@ impl Players {
         self.cur.as_ref().map(|cur| cur.name.clone())
     }
 
-    fn cur_view(&mut self) -> Option<CurrentPlayerView<'_>> {
-        self.cur.as_mut().map(|cur| CurrentPlayerView {
-            player: &cur.player,
-            volume: &mut cur.volume,
-            caps: &mut cur.caps,
-
-            evt_tx: self.evt_tx.clone(),
-            #[cfg(feature = "pulsectl")]
-            volume_controller: &mut self.volume_controller,
-            #[cfg(feature = "pulsectl")]
-            device_index: self.device_index,
-        })
-    }
-
     pub fn list(&self) -> impl Iterator<Item = Arc<str>> + '_ {
-        self.list.iter().cloned()
+        self.list.iter().map(|entry| entry.identity.clone())
     }
 
     pub fn set_cur(&mut self, name: Arc<str>) -> Result<(), Error> {
-        if !self.list.iter().any(|n| n == &name) {
-            return Err(Error::Unknwon(name));
-        }
+        let entry = self
+            .list
+            .iter()
+            .find(|entry| entry.identity == name)
+            .ok_or_else(|| Error::Unknown(name.clone()))?;
 
         if let Some(ref mut cur) = self.cur {
             if cur.name == name {
@@ -283,160 +291,151 @@ impl Players {
             }
         }
 
-        let finder = mpris::PlayerFinder::new()?;
-        let player = finder.find_by_name(&name)?;
-
-        let must_stop = self.spawn_loops(name.clone());
+        let player = zbus::block_on(Player::new(&self.connection, entry.bus_name.clone()))?;
+        let must_stop = self.spawn_loops(name.clone(), entry.bus_name.clone());
 
         self.cur = Some(CurrentPlayer {
             name,
-            must_stop,
             player,
+            must_stop,
             volume: Volume::default(),
             caps: Caps::empty(),
         });
 
         Ok(())
     }
-}
 
-impl Players {
     pub fn handle_event(&mut self, event: impl Into<CtrlSurfEvent>) -> Result<(), Error> {
-        if let Some(mut cur_view) = self.cur_view() {
-            cur_view.handle_event(event)?;
-        }
+        let evt_tx = self.evt_tx.clone();
+        let Some(ref mut cur) = self.cur else {
+            return Ok(());
+        };
 
-        Ok(())
-    }
+        let player = cur.player.clone();
 
-    pub fn send_all_data(&mut self) -> Result<(), Error> {
-        if let Some(mut cur_view) = self.cur_view() {
-            cur_view.update_caps()?;
-            cur_view.send_all_data()?;
-        }
-
-        Ok(())
-    }
-
-    pub fn send_track_meta(&mut self) -> Result<(), Error> {
-        if let Some(cur_view) = self.cur_view() {
-            cur_view.send_track_meta()?;
-        }
-
-        Ok(())
-    }
-
-    pub fn unmute_system(&mut self) {
-        #[cfg(feature = "pulsectl")]
-        {
-            log::debug!("Unmuting using system mixer");
-            self.volume_controller
-                .set_device_mute_by_index(self.device_index, false);
-        }
-        #[cfg(not(feature = "pulsectl"))]
-        log::debug!("Unmuting using system mixer not available");
-    }
-}
-
-impl<'a> CurrentPlayerView<'a> {
-    pub fn handle_event(&mut self, event: impl Into<CtrlSurfEvent>) -> Result<(), Error> {
         use CtrlSurfEvent::*;
-
         match event.into() {
             Transport(event) => {
                 use ctrl_surf::event::Transport::*;
                 match event {
-                    Play => self.player.play()?,
+                    Play => zbus::block_on(player.play())?,
                     Pause | Stop => {
                         // Don't Stop as that leads to no more track being selected.
-                        self.player.pause()?;
+                        zbus::block_on(player.pause())?;
                     }
-                    PlayPause => self.player.play_pause()?,
-                    Previous => self.player.previous()?,
-                    Next => self.player.next()?,
+                    PlayPause => zbus::block_on(player.play_pause())?,
+                    Previous => zbus::block_on(player.previous())?,
+                    Next => zbus::block_on(player.next())?,
                     StepForward => todo!(),
                     StepBackward => todo!(),
                     SetPosition(pos) => {
-                        let cur_pos = self.player.get_position()?;
-                        let target = pos.as_micros() as i64 - cur_pos.as_micros() as i64;
-                        self.player.seek(target)?;
+                        let cur_pos = zbus::block_on(player.position())?
+                            .map(|d| d.as_micros() as i64)
+                            .unwrap_or(0);
+                        let target = pos.as_micros() as i64 - cur_pos;
+                        zbus::block_on(player.seek(MprisDuration::from_micros(target)))?;
                     }
                 }
             }
             Mixer(event) => {
                 use ctrl_surf::event::Mixer::*;
                 match event {
-                    Volume(value) => self.player.set_volume(value)?,
-                    Mute => self.mute()?,
-                    Unmute => self.unmute()?,
+                    Volume(value) => zbus::block_on(player.set_volume(value))?,
+                    Mute => self.mute(&player)?,
+                    Unmute => self.unmute(&player)?,
                 }
             }
             DataRequest => {
-                self.update_caps()?;
-                self.send_all_data()?;
+                cur.caps = Self::get_caps(&player)?;
+                Self::send_all_data_inner(&evt_tx, &player, &cur.caps)?;
             }
         }
 
         Ok(())
     }
 
-    fn send_all_data(&self) -> Result<(), Error> {
-        self.evt_tx.send(Event::Caps(*self.caps))?;
-
-        self.evt_tx
-            .send(self.player.get_playback_status()?.into())?;
-
-        if let Some(vol) = self.player.checked_get_volume()? {
-            self.evt_tx
-                .send(ctrl_surf::event::Mixer::Volume(vol).into())?;
+    fn get_caps(player: &Player) -> Result<Caps, Error> {
+        let mut caps = Caps::empty();
+        if zbus::block_on(player.can_seek())? {
+            caps.insert(Caps::SEEK);
+        }
+        if zbus::block_on(player.can_go_previous())? {
+            caps.insert(Caps::PREVIOUS);
+        }
+        if zbus::block_on(player.can_go_next())? {
+            caps.insert(Caps::NEXT);
         }
 
-        self.send_track_meta()?;
+        // Try to set volume to same value to check if player supports it.
+        if let Ok(vol) = zbus::block_on(player.volume())
+            && zbus::block_on(player.set_volume(vol)).is_ok()
+        {
+            caps.insert(Caps::VOLUME);
+        }
 
-        if let Ok(pos) = self.player.get_position() {
-            self.evt_tx
-                .send(ctrl_surf::event::Data::Position(pos).into())?;
+        Ok(caps)
+    }
+
+    fn send_all_data_inner(
+        evt_tx: &channel::Sender<Event>,
+        player: &Player,
+        caps: &Caps,
+    ) -> Result<(), Error> {
+        evt_tx.send(Event::Caps(*caps))?;
+
+        let status = zbus::block_on(player.playback_status())?;
+        evt_tx.send(status.into())?;
+
+        if let Ok(vol) = zbus::block_on(player.volume()) {
+            evt_tx.send(ctrl_surf::event::Mixer::Volume(vol).into())?;
+        }
+
+        Self::send_track_meta_inner(evt_tx, player)?;
+
+        if let Ok(Some(pos)) = zbus::block_on(player.position()) {
+            let dur = Duration::from_micros(pos.as_micros().max(0) as u64);
+            evt_tx.send(ctrl_surf::event::Data::Position(dur).into())?;
         }
 
         Ok(())
     }
 
-    fn send_track_meta(&self) -> Result<(), Error> {
-        if let Ok(meta) = self.player.get_metadata() {
-            self.evt_tx.send(ctrl_surf::Track::from(meta).into())?;
+    fn send_track_meta_inner(
+        evt_tx: &channel::Sender<Event>,
+        player: &Player,
+    ) -> Result<(), Error> {
+        if let Ok(meta) = zbus::block_on(player.metadata()) {
+            evt_tx.send(ctrl_surf::Track::from(meta).into())?;
         }
 
         Ok(())
     }
 
-    fn update_caps(&mut self) -> Result<(), Error> {
-        *self.caps = get_caps(self.player)?;
-
-        Ok(())
-    }
-
-    fn mute(&mut self) -> Result<(), Error> {
-        use ctrl_surf::event::Mixer;
+    fn mute(&mut self, player: &Player) -> Result<(), Error> {
         use Volume::*;
+        use ctrl_surf::event::Mixer;
 
-        match self.volume {
+        let Some(ref mut cur) = self.cur else {
+            return Ok(());
+        };
+
+        match cur.volume {
             Unmuted | Unknown => {
-                if let Some(vol) = self.player.checked_get_volume()? {
+                if let Ok(vol) = zbus::block_on(player.volume()) {
                     if vol < f64::EPSILON {
                         // Already muted, but don't know previous volume so keep it low
-                        *self.volume = Muted {
+                        cur.volume = Muted {
                             prev_vol: LOW_VOLUME,
                         };
                         return Ok(());
                     }
 
-                    *self.volume = Muted { prev_vol: vol };
-                    self.player.set_volume(0f64)?;
+                    cur.volume = Muted { prev_vol: vol };
+                    zbus::block_on(player.set_volume(0f64))?;
                     return Ok(());
                 }
             }
             Muted { .. } => {
-                // Make sure everyone is up to date.
                 self.evt_tx.send(Mixer::Mute.into())?;
                 return Ok(());
             }
@@ -449,7 +448,7 @@ impl<'a> CurrentPlayerView<'a> {
             log::debug!("Muting using system mixer");
             self.volume_controller
                 .set_device_mute_by_index(self.device_index, true);
-            *self.volume = Muted {
+            cur.volume = Muted {
                 prev_vol: LOW_VOLUME,
             };
             self.evt_tx.send(Mixer::Mute.into())?;
@@ -461,33 +460,35 @@ impl<'a> CurrentPlayerView<'a> {
         Ok(())
     }
 
-    fn unmute(&mut self) -> Result<(), Error> {
-        use ctrl_surf::event::Mixer;
+    fn unmute(&mut self, player: &Player) -> Result<(), Error> {
         use Volume::*;
+        use ctrl_surf::event::Mixer;
 
-        let can_volume = self.caps.contains(Caps::VOLUME);
+        let Some(ref mut cur) = self.cur else {
+            return Ok(());
+        };
 
-        match self.volume {
+        let can_volume = cur.caps.contains(Caps::VOLUME);
+
+        match cur.volume {
             Muted { prev_vol } => {
                 if can_volume {
-                    self.player.set_volume(*prev_vol)?;
-                    *self.volume = Unmuted;
+                    zbus::block_on(player.set_volume(prev_vol))?;
+                    cur.volume = Unmuted;
                     return Ok(());
                 }
             }
             Unknown => {
-                if let Some(vol) = self.player.checked_get_volume()? {
+                if let Ok(vol) = zbus::block_on(player.volume()) {
                     if vol < f64::EPSILON {
                         // Don't know previous volume so unmute to a low volume
-                        self.player.set_volume(LOW_VOLUME)?;
+                        zbus::block_on(player.set_volume(LOW_VOLUME))?;
                     }
-                    // else already unmuted
-                    *self.volume = Unmuted;
+                    cur.volume = Unmuted;
                     return Ok(());
                 }
             }
             Unmuted => {
-                // Make sure everyone is up to date.
                 self.evt_tx.send(Mixer::Unmute.into())?;
                 return Ok(());
             }
@@ -500,7 +501,7 @@ impl<'a> CurrentPlayerView<'a> {
             log::debug!("Unmuting using system mixer");
             self.volume_controller
                 .set_device_mute_by_index(self.device_index, false);
-            *self.volume = Unmuted;
+            cur.volume = Unmuted;
             self.evt_tx.send(Mixer::Unmute.into())?;
         }
 
@@ -509,27 +510,64 @@ impl<'a> CurrentPlayerView<'a> {
 
         Ok(())
     }
-}
 
-impl Players {
-    fn spawn_loops(&mut self, name: Arc<str>) -> Arc<AtomicBool> {
+    pub fn send_all_data(&mut self) -> Result<(), Error> {
+        let evt_tx = self.evt_tx.clone();
+        let Some(ref mut cur) = self.cur else {
+            return Ok(());
+        };
+
+        cur.caps = Self::get_caps(&cur.player)?;
+        let caps = cur.caps;
+        let player = cur.player.clone();
+        Self::send_all_data_inner(&evt_tx, &player, &caps)
+    }
+
+    pub fn send_track_meta(&mut self) -> Result<(), Error> {
+        let evt_tx = self.evt_tx.clone();
+        let Some(ref cur) = self.cur else {
+            return Ok(());
+        };
+
+        Self::send_track_meta_inner(&evt_tx, &cur.player)
+    }
+
+    pub fn unmute_system(&mut self) {
+        #[cfg(feature = "pulsectl")]
+        {
+            log::debug!("Unmuting using system mixer");
+            self.volume_controller
+                .set_device_mute_by_index(self.device_index, false);
+        }
+        #[cfg(not(feature = "pulsectl"))]
+        log::debug!("Unmuting using system mixer not available");
+    }
+
+    fn spawn_loops(
+        &mut self,
+        name: Arc<str>,
+        bus_name: zbus::names::OwnedBusName,
+    ) -> Arc<AtomicBool> {
         let must_stop = Arc::new(AtomicBool::new(false));
 
         let evt_tx = self.evt_tx.clone();
         let must_stop_cl = must_stop.clone();
         let name_cl = name.clone();
+        let conn = self.connection.clone();
+        let bus_name_cl = bus_name.clone();
         log::debug!("Spawning event loop for MPRIS player {name}");
         std::thread::spawn(move || {
-            if let Err(err) = Self::event_loop(name_cl, evt_tx, must_stop_cl) {
+            if let Err(err) = Self::event_loop(conn, bus_name_cl, name_cl, evt_tx, must_stop_cl) {
                 log::error!("MPRIS Player event loop: {err}");
             }
         });
 
         let evt_tx = self.evt_tx.clone();
         let must_stop_cl = must_stop.clone();
+        let conn = self.connection.clone();
         log::debug!("Spawning progress loop for MPRIS player {name}");
         std::thread::spawn(move || {
-            if let Err(err) = Self::progress_loop(name, evt_tx, must_stop_cl) {
+            if let Err(err) = Self::progress_loop(conn, bus_name, evt_tx, must_stop_cl) {
                 log::error!("MPRIS Player progress loop: {err}");
             }
         });
@@ -538,34 +576,96 @@ impl Players {
     }
 
     fn event_loop(
+        connection: zbus::Connection,
+        bus_name: zbus::names::OwnedBusName,
         name: Arc<str>,
         evt_tx: channel::Sender<Event>,
         stopper: Arc<AtomicBool>,
     ) -> Result<(), Error> {
-        let finder = mpris::PlayerFinder::new()?;
-        let player = finder.find_by_name(&name)?;
+        use futures_util::StreamExt;
+        use std::collections::HashMap;
+
+        let player = zbus::block_on(Player::new(&connection, bus_name.clone()))?;
 
         evt_tx.send(Event::PlayerSpawned(name))?;
 
-        // events.next() is blocking...
-        for event in player.events()? {
+        // PropertiesChanged is emitted on org.freedesktop.DBus.Properties, not on the
+        // MPRIS player interface. A proxy for the wrong interface never matches the signal.
+        let props_proxy = zbus::block_on(zbus::Proxy::new(
+            &connection,
+            bus_name,
+            MPRIS_OBJECT_PATH,
+            "org.freedesktop.DBus.Properties",
+        ))?;
+
+        let mut stream = zbus::block_on(props_proxy.receive_signal("PropertiesChanged"))?;
+
+        loop {
             if stopper.load(Ordering::Acquire) {
                 break;
             }
 
-            match event? {
-                mpris::Event::Playing => {
-                    let caps = get_caps(&player)?;
-                    evt_tx.send(Event::Caps(caps))?;
-                    evt_tx.send(ctrl_surf::event::Transport::Play.into())?;
+            let msg = match zbus::block_on(stream.next()) {
+                Some(msg) => msg,
+                None => break,
+            };
+
+            let body = msg.body();
+            let (interface_name, changed, invalidated): (
+                String,
+                HashMap<String, zbus::OwnedVariant>,
+                Vec<String>,
+            ) = match body.deserialize() {
+                Ok(data) => data,
+                Err(err) => {
+                    log::error!("MPRIS signal body error: {err}");
+                    continue;
                 }
-                mpris::Event::VolumeChanged(vol) if vol > f64::EPSILON => {
-                    evt_tx.send(ctrl_surf::event::Mixer::Volume(vol).into())?;
+            };
+
+            if interface_name != MPRIS_PLAYER_INTERFACE {
+                continue;
+            }
+
+            // Some players invalidate Metadata instead of sending the new value.
+            // Fetch on demand in both cases: the D-Bus roundtrip gives the player
+            // time to finish writing temporary cover art files.
+            if (invalidated.iter().any(|p| p == "Metadata") || changed.contains_key("Metadata"))
+                && let Ok(meta) = zbus::block_on(player.metadata())
+            {
+                let _ = evt_tx.send(ctrl_surf::Track::from(meta).into());
+            }
+
+            for (property, value) in &changed {
+                match property.as_str() {
+                    "PlaybackStatus" => {
+                        if let Ok(status_str) = value.downcast_ref::<&str>() {
+                            let status = match status_str.to_lowercase().as_str() {
+                                "playing" => PlaybackStatus::Playing,
+                                "paused" => PlaybackStatus::Paused,
+                                "stopped" => PlaybackStatus::Stopped,
+                                _ => continue,
+                            };
+                            if status == PlaybackStatus::Playing
+                                && let Ok(caps) = Self::get_caps(&player)
+                            {
+                                let _ = evt_tx.send(Event::Caps(caps));
+                            }
+                            let _ = evt_tx.send(status.into());
+                        }
+                    }
+                    "Metadata" => {}
+                    "Volume" => {
+                        if let Ok(vol) = value.downcast_ref::<f64>() {
+                            if vol > f64::EPSILON {
+                                let _ = evt_tx.send(ctrl_surf::event::Mixer::Volume(vol).into());
+                            } else {
+                                let _ = evt_tx.send(ctrl_surf::event::Mixer::Mute.into());
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                mpris::Event::VolumeChanged(_) => {
-                    evt_tx.send(ctrl_surf::event::Mixer::Mute.into())?;
-                }
-                event => evt_tx.send(event.into())?,
             }
         }
 
@@ -573,30 +673,34 @@ impl Players {
     }
 
     fn progress_loop(
-        player_name: Arc<str>,
+        connection: zbus::Connection,
+        bus_name: zbus::names::OwnedBusName,
         evt_tx: channel::Sender<Event>,
         stopper: Arc<AtomicBool>,
     ) -> Result<(), Error> {
-        let finder = mpris::PlayerFinder::new()?;
-        let player = finder.find_by_name(&player_name)?;
+        let player = zbus::block_on(Player::new(&connection, bus_name))?;
 
-        let mut progress = player.track_progress(PROGRESS_INTERVAL_MS)?;
-        let mut last_pos = std::time::Duration::MAX;
+        let mut last_pos = Duration::MAX;
         loop {
             if stopper.load(Ordering::Acquire) {
                 break;
             }
 
-            let tick = progress.tick();
-            if tick.player_quit {
-                let _ = evt_tx.send(ctrl_surf::event::Transport::Stop.into());
-                break;
-            }
+            std::thread::sleep(PROGRESS_INTERVAL);
 
-            let pos = tick.progress.position();
-            if last_pos != pos {
-                evt_tx.send(ctrl_surf::event::Data::Position(pos).into())?;
-                last_pos = pos;
+            match zbus::block_on(player.position()) {
+                Ok(Some(pos)) => {
+                    let dur = Duration::from_micros(pos.as_micros().max(0) as u64);
+                    if last_pos != dur {
+                        let _ = evt_tx.send(ctrl_surf::event::Data::Position(dur).into());
+                        last_pos = dur;
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    let _ = evt_tx.send(ctrl_surf::event::Transport::Stop.into());
+                    break;
+                }
             }
         }
 
@@ -604,41 +708,35 @@ impl Players {
     }
 }
 
-fn get_caps(player: &mpris::Player) -> Result<Caps, Error> {
-    let mut caps = Caps::empty();
-    if player.can_seek()? {
-        caps.insert(Caps::SEEK);
+impl Drop for Players {
+    fn drop(&mut self) {
+        self.watcher_stop.store(true, Ordering::Release);
     }
-    if player.can_go_previous()? {
-        caps.insert(Caps::PREVIOUS);
-    }
-    if player.can_go_next()? {
-        caps.insert(Caps::NEXT);
-    }
-
-    if let Some(vol) = player.checked_get_volume()? {
-        // Try to set volume to same value to check if players supports it.
-        if player.checked_set_volume(vol)? {
-            caps.insert(Caps::VOLUME);
-        }
-    }
-
-    Ok(caps)
 }
 
-impl From<mpris::Metadata> for ctrl_surf::Track {
-    fn from(meta: mpris::Metadata) -> Self {
+impl From<Metadata> for ctrl_surf::Track {
+    fn from(meta: Metadata) -> Self {
         let artist = meta
             .artists()
-            .and_then(|artists| artists.first().map(|artist| Arc::from(*artist)));
+            .and_then(|artists| artists.first().map(|artist| Arc::from(artist.as_str())));
 
         let image_url = meta.art_url().map(Arc::from);
+        log::debug!("Metadata art_url: {image_url:?}");
+
+        let duration = meta.length().map(|d| {
+            let micros = d.as_micros();
+            if micros >= 0 {
+                Duration::from_micros(micros as u64)
+            } else {
+                Duration::ZERO
+            }
+        });
 
         ctrl_surf::Track {
             artist,
-            album: meta.album_name().map(Arc::from),
+            album: meta.album().map(Arc::from),
             title: meta.title().map(Arc::from),
-            duration: meta.length(),
+            duration,
             image_url,
         }
     }
