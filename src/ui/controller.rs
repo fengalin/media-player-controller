@@ -74,6 +74,7 @@ struct Controller {
     ctrl_surf_conn_timeout: Option<timer::Guard>,
 
     midi_ports: midi::port::InOutManager,
+    scanner: midi::Scanner,
     ports_panel: Arc<Mutex<super::PortsPanel>>,
 
     players: mpris::Players,
@@ -121,6 +122,7 @@ impl Controller {
             ctrl_surf_conn_timeout: None,
 
             midi_ports,
+            scanner: midi::Scanner::new(),
 
             ports_panel,
             players,
@@ -203,6 +205,9 @@ impl Controller {
 /// MIDI stuff.
 impl Controller {
     fn refresh_ports(&mut self) -> anyhow::Result<()> {
+        if self.scanner.is_scanning() {
+            return Err(midi::Error::ScanningPorts.into());
+        }
         self.midi_ports.refresh()?;
         self.ports_panel.lock().unwrap().update(&self.midi_ports);
 
@@ -284,7 +289,7 @@ impl Controller {
                                 self.ctrl_surf_panel.lock().unwrap().cur
                             );
 
-                            self.midi_ports.abort_scanner();
+                            self.scanner.abort();
                             // FIXME re-enable UI in case we were scanning
                         }
                         Result(Err(err)) => {
@@ -293,7 +298,7 @@ impl Controller {
                                 self.ctrl_surf_panel.lock().unwrap().cur
                             );
 
-                            if self.midi_ports.is_scanning() {
+                            if self.scanner.is_scanning() {
                                 let _ = self.scan_next();
                             }
                         }
@@ -351,7 +356,7 @@ impl Controller {
                     self.ctrl_surf_panel.lock().unwrap().cur.clone(),
                 );
 
-                if self.midi_ports.is_scanning() {
+                if self.scanner.is_scanning() {
                     log::info!("{err}");
                     let _ = self.scan_next();
                 } else {
@@ -375,7 +380,11 @@ impl Controller {
     }
 
     fn scan_next(&mut self) -> Option<Arc<str>> {
-        match self.midi_ports.scanner_next() {
+        let scanner = std::mem::take(&mut self.scanner);
+        let (scanner, port_name) = scanner.next(&mut self.midi_ports);
+        self.scanner = scanner;
+
+        match port_name {
             Some(port_name) => {
                 log::info!("Scanning {port_name}");
                 self.ports_panel.lock().unwrap().update(&self.midi_ports);
