@@ -99,15 +99,15 @@ impl PortsPanel {
 
         let mut resp = Vec::new();
         if let Some(storage) = storage {
-            if let Some(port) = storage.get_string(STORAGE_PORT_IN) {
-                if port != DISCONNECTED.as_ref() {
-                    resp.push(Connect((Direction::In, port.into())));
-                }
+            if let Some(port) = storage.get_string(STORAGE_PORT_IN)
+                && port != DISCONNECTED.as_ref()
+            {
+                resp.push(Connect((Direction::In, port.into())));
             }
-            if let Some(port) = storage.get_string(STORAGE_PORT_OUT) {
-                if port != DISCONNECTED.as_ref() {
-                    resp.push(Connect((Direction::Out, port.into())));
-                }
+            if let Some(port) = storage.get_string(STORAGE_PORT_OUT)
+                && port != DISCONNECTED.as_ref()
+            {
+                resp.push(Connect((Direction::Out, port.into())));
             }
         }
 

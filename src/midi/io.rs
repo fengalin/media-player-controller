@@ -3,16 +3,12 @@ use std::sync::Arc;
 pub type MidiIn<D> = DirectionalConnection<midir::MidiInput, midir::MidiInputConnection<D>, D>;
 pub type MidiOut = DirectionalConnection<midir::MidiOutput, midir::MidiOutputConnection, ()>;
 
+#[derive(Default)]
 pub enum DirectionalConnection<IO: midir::MidiIO, C, D> {
     Connected(C),
     Disconnected((IO, D)),
+    #[default]
     None,
-}
-
-impl<IO: midir::MidiIO, C, D> Default for DirectionalConnection<IO, C, D> {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 impl<IO: midir::MidiIO, C, D> DirectionalConnection<IO, C, D> {
@@ -113,12 +109,11 @@ impl MidiOut {
     pub fn send(&mut self, msg: &[u8]) -> Result<(), super::Error> {
         match self {
             Self::Connected(conn) => {
-                conn.send(msg).map_err(|err| {
+                conn.send(msg).inspect_err(|&err| {
                     log::error!(
                         "Failed to send MIDI msg {}: {err}",
                         crate::bytes::Displayable::from(msg)
                     );
-                    err
                 })?;
             }
             _ => {

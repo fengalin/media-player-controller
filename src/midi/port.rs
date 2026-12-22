@@ -1,7 +1,7 @@
 use crossbeam_channel as channel;
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
-use super::{io, Error, Msg};
+use super::{Error, Msg, io};
 
 pub type PortsIn<D> = DirectionalPorts<midir::MidiInput, midir::MidiInputConnection<D>, D>;
 pub type PortsOut = DirectionalPorts<midir::MidiOutput, midir::MidiOutputConnection, ()>;
@@ -61,10 +61,10 @@ impl<IO: midir::MidiIO, Conn, D> DirectionalPorts<IO, Conn, D> {
         for port in conn.ports().iter() {
             let name = conn.port_name(port)?;
             if !name.starts_with(self.client_name.as_ref()) {
-                if let Some(ref prev_ref) = prev {
-                    if prev_ref.as_ref() == name {
-                        self.cur = prev.take();
-                    }
+                if let Some(ref prev_ref) = prev
+                    && prev_ref.as_ref() == name
+                {
+                    self.cur = prev.take();
                 }
 
                 self.map.insert(name.into(), port.clone());

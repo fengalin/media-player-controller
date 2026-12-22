@@ -1,4 +1,4 @@
-use super::{app::Request, ctrl_surf, player, port, App};
+use super::{App, app::Request, ctrl_surf, player, port};
 
 pub struct Dispatcher<T>(std::marker::PhantomData<*const T>);
 

@@ -1,11 +1,12 @@
-use once_cell::sync::Lazy;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use crate::{
     ctrl_surf::{
-        self,
+        self, Error, Msg, Timecode,
         event::{self, *},
-        Error, Msg, Timecode,
     },
     midi,
 };
@@ -61,7 +62,7 @@ mod fader {
     pub const TOUCH_THRSD: u8 = 64;
 }
 
-static NO_APP: Lazy<Arc<str>> = Lazy::new(|| "_NOAPP_".into());
+static NO_APP: LazyLock<Arc<str>> = LazyLock::new(|| "_NOAPP_".into());
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
@@ -114,7 +115,7 @@ impl crate::ctrl_surf::ControlSurface for Mackie {
     fn start_connection(&mut self) -> Vec<Msg> {
         use connection::*;
 
-        log::debug!("Attempt to connect to device {:#02x}", self.device_id);
+        log::debug!("Attempt to connect to device {:#04x}", self.device_id);
 
         self.state = State::Connecting(ConnectionStatus::DeviceQueried);
 
@@ -126,7 +127,7 @@ impl crate::ctrl_surf::ControlSurface for Mackie {
 
     fn abort_connection(&mut self) -> Vec<Msg> {
         if let State::Connecting(_) = self.state {
-            log::debug!("Aborting connection to device {:#02x}", self.device_id);
+            log::debug!("Aborting connection to device {:#04x}", self.device_id);
 
             self.state = State::Disconnected;
         }
@@ -143,9 +144,9 @@ impl crate::ctrl_surf::ControlSurface for Mackie {
             match midi::Tag::from_tag_chan(tag_chan) {
                 button::TAG => {
                     if let Some(id_value) = buf.get(1..=2) {
-                        use button::*;
                         use Mixer::*;
                         use Transport::*;
+                        use button::*;
 
                         match id_value {
                             [MUTE, PRESSED] => {
@@ -251,9 +252,9 @@ impl crate::ctrl_surf::ControlSurface for Mackie {
     }
 
     fn reset(&mut self) -> Vec<Msg> {
+        use State::*;
         use button::*;
         use display_7_seg::*;
-        use State::*;
 
         let mut list = Vec::new();
 
@@ -354,8 +355,8 @@ impl Mackie {
     }
 
     fn app_play(&mut self) -> Vec<Msg> {
-        use button::*;
         use State::*;
+        use button::*;
 
         let mut list = Vec::new();
         let tag_chan = button::TAG | self.chan;
@@ -375,8 +376,8 @@ impl Mackie {
     }
 
     fn app_pause(&mut self) -> Vec<Msg> {
-        use button::*;
         use State::*;
+        use button::*;
 
         let mut list = Vec::new();
         let tag_chan = button::TAG | self.chan;
@@ -436,8 +437,8 @@ impl Mackie {
 
     fn device_connection(&mut self, msg: midi::Msg) -> Result<Vec<Msg>, Error> {
         use crate::bytes::Displayable;
-        use connection::*;
         use Error::*;
+        use connection::*;
 
         let payload = msg.parse_sysex()?;
 
@@ -522,7 +523,7 @@ impl Mackie {
     }
 
     fn device_connected(&mut self) -> Vec<Msg> {
-        log::debug!("Connected to device {:#02x}", self.device_id);
+        log::debug!("Connected to device {:#04x}", self.device_id);
         self.state = State::PendingAppData;
 
         vec![
